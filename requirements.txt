@@ -1,0 +1,5 @@
+javalang
+openai==0.28
+pandas
+pydantic-settings
+tiktoken

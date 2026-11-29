@@ -1,97 +1,45 @@
-from refAgent.OpenaiLLM import OpenAILLM
-from refAgent.prompt import REFACTORING_GENERATOR_PROMPT, PLANNER_PROMPT, COMPILER_PROMPT, TEST_SUMMARY_PROMPT, MULTI_TEST_SUMMARY_PROMPT
-from utilities import compile_project_with_maven, run_maven_test
+import re
 from typing import Optional
+
+from refAgent.LLM import OpenAILLM
+from refAgent.prompt import REFACTORING_GENERATOR_PROMPT, PLANNER_PROMPT, COMPILER_PROMPT, TEST_SUMMARY_PROMPT
 from settings import Settings
 
-# Load settings once for default token limits
 _config = Settings()
 
 
+def extract_java(reply: str) -> str:
+    """The largest fenced code block of a reply, or the reply itself."""
+    blocks = re.findall(r"```(?:java)?[ \t]*\n(.*?)```", reply, re.S)
+    if blocks:
+        return max(blocks, key=len).strip() + "\n"
+    return reply.replace("```java", "").replace("```", "").strip() + "\n"
+
+
 class BaseAgent:
-    """Minimal base agent that wraps an LLM instance and provides a send helper.
-
-    Subclasses can reuse `send` to call the LLM and get a cleaned text reply.
-    """
-
-    def __init__(self, api_key: str, model: str = "gpt-4", max_tokens: Optional[int] = None):
+    def __init__(self, api_key: str, model: str, max_tokens: int):
         self.llm = OpenAILLM(api_key)
         self.model = model
-        # per-agent max tokens (fallback to global default)
-        self.max_tokens = max_tokens if max_tokens is not None else _config.DEFAULT_MAX_TOKENS
+        self.max_tokens = max_tokens
 
-    def send(self, system_prompt: Optional[str], user_query: str, max_tokens: Optional[int] = None) -> str:
-        """Call the underlying LLM and return a cleaned string reply.
-
-        This method strips surrounding triple-backtick code fences if present.
-        """
-        # prefer explicit call-time max_tokens, otherwise use agent default
-        tokens = max_tokens if max_tokens is not None else self.max_tokens
-        reply = self.llm.query_llm(system_prompt, user_query, model=self.model, max_tokens=tokens)
-
-        if not isinstance(reply, str):
-            return reply
-
-        text = reply.strip()
-        if text.startswith("```") and text.endswith("```"):
-            lines = text.splitlines()
-            if len(lines) >= 3:
-                return "\n".join(lines[1:-1])
-            return ""
-
-        return text
-
-
-class RefactoringGeneratorAgent(BaseAgent):
-    """Agent that executes the strict executor prompt workflow.
-
-    By default it uses `EXECUTOR_PROMPT` as the system prompt; a prompt override
-    can be provided per-call.
-    """
-
-    def __init__(self, api_key: str, model: str = "gpt-4", max_tokens: Optional[int] = None):
-        # default to configured refactoring generator max tokens
-        default = _config.REFRACTORING_GENERATOR_MAX_TOKENS if max_tokens is None else max_tokens
-        super().__init__(api_key, model=model, max_tokens=default)
-
-    def run(self, user_query: str, use_refactoring_generator_prompt: bool = True, prompt_override: Optional[str] = None, max_tokens: Optional[int] = None):
-        system_prompt = prompt_override if prompt_override is not None else (REFACTORING_GENERATOR_PROMPT if use_refactoring_generator_prompt else None)
-        return self.send(system_prompt, user_query, max_tokens=max_tokens)
-
+    def send(self, system_prompt: Optional[str], user_query: str) -> str:
+        return self.llm.query_llm(system_prompt, user_query, model=self.model, max_tokens=self.max_tokens)
 
 
 class PlannerAgent(BaseAgent):
-    """Planner agent that analyzes a Java class and returns a JSON-like plan
-    indicating which methods need refactoring and short improvement instructions.
+    def __init__(self, api_key: str, model: str):
+        super().__init__(api_key, model, _config.PLANNER_MAX_TOKENS)
 
-    This agent follows the planner prompt pattern used in `RefAgent_main.py`.
-    """
-
-    def __init__(self, api_key: str, model: str = "gpt-4", max_tokens: Optional[int] = None):
-        default = _config.PLANNER_MAX_TOKENS if max_tokens is None else max_tokens
-        super().__init__(api_key, model=model, max_tokens=default)
-
-    def analyze_methods(self, java_code: str, cko_metrics: str, max_tokens: Optional[int] = None) -> str:
-        """Return the planner instruction JSON as produced by the LLM.
-
-        Args:
-            java_code: Full Java class source to analyze.
-            cko_metrics: String representation of the class CKO metrics.
-            max_tokens: Max tokens to request from the LLM.
-
-        Returns:
-            The raw string reply from the LLM (expected JSON-like). The caller
-            can parse this string into a Python dict if desired.
-        """
-        system_prompt = PLANNER_PROMPT
-
+    def analyze_methods(self, java_code: str, cko_metrics: str, dependents: str = "") -> str:
+        dependents_block = (f"\n                Source code of the dependent classes (classes that use this class) :\n{dependents}\n"
+                            if dependents else "")
         query = f"""
                 For each method in the provided Java class :
                 {java_code}
 
                 Class CKO metrics :
                 {cko_metrics}
-
+                {dependents_block}
                 Provide your response in a json format as follow :
                 {{
                 Method1: (yes, improvement instruction),
@@ -101,116 +49,32 @@ class PlannerAgent(BaseAgent):
 
                 Avoid using natural lanquage explanation
                 """
+        return self.send(PLANNER_PROMPT, query)
 
-        return self.send(system_prompt, query, max_tokens=max_tokens)
+
+class RefactoringGeneratorAgent(BaseAgent):
+    def __init__(self, api_key: str, model: str):
+        super().__init__(api_key, model, _config.REFRACTORING_GENERATOR_MAX_TOKENS)
+
+    def run(self, user_query: str) -> str:
+        return extract_java(self.send(REFACTORING_GENERATOR_PROMPT, user_query))
 
 
 class CompilerAgent(BaseAgent):
-    """Agent that compiles a Maven project and summarizes compilation errors using the LLM.
+    def __init__(self, api_key: str, model: str):
+        super().__init__(api_key, model, _config.COMPILER_MAX_TOKENS)
 
-    Usage:
-        compiler = CompilerAgent(api_key)
-        is_compiled, summary = compiler.compile_and_summarize(project_directory, original_code)
-
-    Returns:
-        (is_compiled: bool, summary: str) - when compilation fails, `summary` contains the
-        LLM-produced summary/suggestions; when compilation succeeds, `summary` is an empty string.
-    """
-
-    def __init__(self, api_key: str, model: str = "gpt-4", max_tokens: Optional[int] = None):
-        default = _config.COMPILER_MAX_TOKENS if max_tokens is None else max_tokens
-        super().__init__(api_key, model=model, max_tokens=default)
-
-    def compile_and_summarize(self, project_directory: str, original_code: str, refactored_code: str, max_tokens: Optional[int] = None):
-        """Compile the project and if compilation fails, ask the LLM to summarize the error.
-
-        Args:
-            project_directory: Path to the Maven project to compile.
-            original_code: The original Java source (or relevant files) to attach to the prompt.
-            max_tokens: Max tokens to request from the LLM when summarizing.
-
-        Returns:
-            (is_compiled: bool, summary: str)
-        """
-        is_compiled, stderr = compile_project_with_maven(project_directory)
-
-        if is_compiled:
-            return True, ""
-
-        # Use the shared compiler prompt from prompt.py
-        system_prompt = COMPILER_PROMPT
-
-        user_query = f"Compilation stderr:\n{stderr}\n\nOriginal Java code :\n{original_code}.\n\nRefactored Relevant Java code:\n{refactored_code}"
-
-        summary = self.send(system_prompt, user_query, max_tokens=max_tokens)
-
-        return False, summary
+    def summarize(self, build_errors: str, original_code: str, refactored_code: str) -> str:
+        return self.send(COMPILER_PROMPT,
+                         f"Compilation stderr:\n{build_errors}\n\nOriginal Java code :\n{original_code}.\n\n"
+                         f"Refactored Relevant Java code:\n{refactored_code}")
 
 
 class TestAgent(BaseAgent):
-    """Agent that runs Maven tests and summarizes failures using the LLM.
+    def __init__(self, api_key: str, model: str):
+        super().__init__(api_key, model, _config.TEST_MAX_TOKENS)
 
-    Usage:
-        tester = TestAgent(api_key)
-        process, summary = tester.run_test_and_summarize(class_name, project_dir, original_code)
-
-    Returns:
-        (process: subprocess.CompletedProcess, summary: str) - when test fails, `summary` contains the
-        LLM-produced JSON summary/suggestions; when test passes, `summary` is an empty string.
-    """
-
-    def __init__(self, api_key: str, model: str = "gpt-4", max_tokens: Optional[int] = None):
-        default = _config.TEST_MAX_TOKENS if max_tokens is None else max_tokens
-        super().__init__(api_key, model=model, max_tokens=default)
-
-    def run_test_and_summarize(self, class_name: str, project_dir: str = '.', method_name: str = None, original_code: str = '',refactored_code:str = '', verify: bool = False, max_tokens: Optional[int] = None):
-        """Run `mvn test` (optionally for a single class/method). If the test process fails, ask the LLM to summarize the failure.
-
-        Returns:
-            (process: CompletedProcess, summary: str)
-        """
-        process = run_maven_test(class_name, method_name=method_name, project_dir=project_dir, verify=verify)
-
-        if process.returncode == 0:
-            return process, ""
-
-        # Build prompt and call LLM to summarize the test failure
-        # Include both original and refactored code in the prompt when available to help diagnose regressions
-        code_block = ""
-        if original_code:
-            code_block += f"Original Java code:\n{original_code}\n\n"
-        if refactored_code:
-            code_block += f"Refactored Java code:\n{refactored_code}\n\n"
-
-        user_query = f"Test stderr:\n{process.stderr}\n\n{code_block}Respond in JSON as described."
-
-        system_prompt = TEST_SUMMARY_PROMPT
-
-        summary = self.send(system_prompt, user_query, max_tokens=max_tokens)
-        return process, summary
-
-    def combine_summaries(self, summaries: list, original_code: str = '', refactored_code: str = '', max_tokens: Optional[int] = None) -> str:
-        """Combine multiple test failure summaries into one using the LLM.
-
-        Args:
-            summaries: List of strings (individual summaries or stderr snippets).
-            original_code: Optional original Java source for context.
-            refactored_code: Optional refactored Java source for context.
-
-        Returns:
-            A single LLM-produced summary string (JSON-like) combining the inputs.
-        """
-        system_prompt = MULTI_TEST_SUMMARY_PROMPT
-
-        joined = "\n---\n".join([s for s in summaries if s])
-
-        code_block = ""
-        if original_code:
-            code_block += f"Original Java code:\n{original_code}\n\n"
-        if refactored_code:
-            code_block += f"Refactored Java code:\n{refactored_code}\n\n"
-
-        user_query = f"Multiple test failure reports:\n{joined}\n\n{code_block}Respond in JSON as described."
-
-        combined = self.send(system_prompt, user_query, max_tokens=max_tokens)
-        return combined
+    def summarize(self, test_output: str, original_code: str, refactored_code: str) -> str:
+        return self.send(TEST_SUMMARY_PROMPT,
+                         f"Test stderr:\n{test_output}\n\nOriginal Java code:\n{original_code}\n\n"
+                         f"Refactored Java code:\n{refactored_code}\n\nRespond in JSON as described.")
