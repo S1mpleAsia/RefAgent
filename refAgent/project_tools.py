@@ -219,11 +219,15 @@ class ProjectIndex:
 
 # ---- EvoSuite
 
+FAIL_ON_ORIGINAL = "generated tests fail on the original code"
+
+
 class EvoSuiteTests:
     """Regression tests generated on the original class, compiled once, run with JUnit directly."""
 
     def __init__(self, index, fqn, source_path, cache_dir, search_budget=30, seed=42):
         self.index, self.fqn, self.source_path = index, fqn, source_path
+        self.excluded = set()
         self.dir = os.path.join(os.path.abspath(cache_dir), fqn)
         self.search_budget, self.seed = search_budget, seed
         self.status_file = os.path.join(self.dir, "status.json")
@@ -240,23 +244,42 @@ class EvoSuiteTests:
                 return json.load(f)
         return None
 
-    def prepare(self):
-        """Generate, compile and run the tests once. The project must be built from the original code."""
+    def needs_prepare(self):
+        """True if there are no tests yet, or they were discarded as a whole by an earlier version."""
         status = self.status()
-        if status is None:
-            shutil.rmtree(self.dir, ignore_errors=True)
-            os.makedirs(os.path.join(self.dir, "out"))
-            status = {"available": False, "tests": 0, "reason": self._generate()}
-            if not status["reason"]:
-                ok, out = self.run()
-                m = re.search(r"OK \((\d+) tests?\)", out)
-                if ok and m:
-                    status.update(available=True, tests=int(m.group(1)))
-                else:
-                    status["reason"] = "generated tests fail on the original code"
+        return status is None or (status.get("reason") == FAIL_ON_ORIGINAL and "excluded" not in status)
+
+    def prepare(self):
+        """Generate, compile and run the tests once. The project must be built from the original code.
+        Tests that fail on the original code (EvoSuite's sandbox blocks some library calls) are excluded."""
+        status = self.status()
+        if self.needs_prepare():
+            if status is None:
+                shutil.rmtree(self.dir, ignore_errors=True)
+                os.makedirs(os.path.join(self.dir, "out"))
+                reason = self._generate()
+            else:
+                reason = ""
+            status = {"available": False, "tests": 0, "excluded": [], "reason": reason}
+            if not reason:
+                failed, total = set(), 0
+                for _ in range(3):   # the set of failing tests varies a little between runs
+                    out = self._junit(300)
+                    m = re.search(r"OK \((\d+) tests?\)|Tests run: (\d+)", out)
+                    total = int(m.group(1) or m.group(2)) if m else 0
+                    failed |= self._failed(out)
+                failed = sorted(failed)
+                status.update(tests=total - len(failed), excluded=failed, available=total > len(failed))
+                if not status["available"]:
+                    status["reason"] = FAIL_ON_ORIGINAL
             with open(self.status_file, "w") as f:
                 json.dump(status, f, indent=2)
+        self.excluded = set(status.get("excluded", []))
         return status
+
+    @staticmethod
+    def _failed(report):
+        return set(re.findall(r"^\d+\) (\w+)\(", report, re.M))
 
     def _generate(self):
         """Returns an empty string on success, else the reason."""
@@ -278,13 +301,30 @@ class EvoSuiteTests:
                               capture_output=True, text=True, errors="replace")
         return "" if comp.returncode == 0 else "generated tests do not compile: " + comp.stderr[:300]
 
+    def _junit(self, timeout):
+        p = subprocess.run(["java", "-cp", self._classpath(with_tests=True), "org.junit.runner.JUnitCore",
+                            self.fqn + "_ESTest"],
+                           capture_output=True, text=True, errors="replace", timeout=timeout, cwd=self.dir)
+        return p.stdout + ("" if re.search(r"OK \(\d+ tests?\)|Tests run: \d+", p.stdout) else "\n" + p.stderr[-2000:])
+
+    def _new_failures(self, out):
+        """Failure reports of tests that passed on the original code."""
+        start = out.rfind("\nThere w")   # JUnit's failure list, without EvoSuite's log
+        blocks = re.split(r"\n(?=\d+\) \w+\()", out[start:])[1:] if start >= 0 else []
+        return {name: b for b in blocks for name in self._failed(b) - self.excluded}
+
     def run(self, timeout=300):
-        """Run the tests against the classes currently compiled in the project."""
+        """Run the tests against the classes currently compiled in the project. Returns (passed, report).
+        A test counts as failing only if it fails twice."""
         try:
-            p = subprocess.run(["java", "-cp", self._classpath(with_tests=True), "org.junit.runner.JUnitCore",
-                                self.fqn + "_ESTest"],
-                               capture_output=True, text=True, errors="replace", timeout=timeout, cwd=self.dir)
-            report = p.stdout[max(p.stdout.rfind("\nThere w"), 0):]   # JUnit's failure list, without EvoSuite's log
-            return p.returncode == 0, report + "\n" + p.stderr[-2000:]
+            out = self._junit(timeout)
+            new = self._new_failures(out)
+            if new:
+                out = self._junit(timeout)
+                new = {n: b for n, b in self._new_failures(out).items() if n in new}
         except subprocess.TimeoutExpired:
             return False, f"EvoSuite tests timed out after {timeout} seconds"
+        if new:
+            return False, f"There were {len(new)} failures:\n" + "\n".join(new.values())
+        ran = re.search(r"OK \(\d+ tests?\)|Tests run: \d+", out)
+        return bool(ran), ran.group(0) if ran else out[-3000:]

@@ -428,7 +428,10 @@ def main():
 
     # EvoSuite needs the original compiled code, so generate before any class is refactored.
     for n, run in enumerate(runs, 1):
-        if args.evosuite == "off" or run.evosuite.status() is not None:
+        if args.evosuite == "off":
+            continue
+        if not run.evosuite.needs_prepare():
+            run.evosuite.prepare()   # loads the cached status
             continue
         if args.evosuite == "missing" and index.related_tests(run.fqn):
             continue
