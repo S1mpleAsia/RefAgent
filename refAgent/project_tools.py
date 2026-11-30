@@ -244,8 +244,9 @@ class EvoSuiteTests:
     def _generate(self):
         """Returns an empty string on success, else the reason."""
         try:
-            gen = subprocess.run(
-                ["java", "-jar", EVOSUITE_JAR, "-class", self.fqn, "-projectCP", self._classpath(),
+            cp = self._classpath()
+            gen = subprocess.run(   # the project classpath also goes to EvoSuite's own JVM, or classes using Hadoop fail
+                ["java", "-cp", EVOSUITE_JAR + os.pathsep + cp, "org.evosuite.EvoSuite", "-class", self.fqn, "-projectCP", cp,
                  "-seed", str(self.seed), f"-Dsearch_budget={self.search_budget}", "-Dminimize=true",
                  "-Dshow_progress=false"],
                 cwd=self.dir, capture_output=True, text=True, errors="replace",

@@ -299,7 +299,7 @@ def main():
     log(f"Building {after_root} ...")
     ok, out = pt.build_project(after_root)
     if not ok:
-        raise SystemExit("Build failed:\n" + pt.error_excerpt(out, 4000))
+        raise SystemExit("Build failed:\n" + (pt.error_excerpt(out, 4000) or out[-3000:]))
 
     index = pt.ProjectIndex(after_root)
     log(f"Indexed {len(index.sources)} classes, {index.build_graph()} dependency edges")
