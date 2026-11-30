@@ -5,6 +5,7 @@
 All modes use the same compile and test check.
 """
 import argparse
+import csv
 import json
 import os
 import random
@@ -67,6 +68,22 @@ def designite_metrics(java_code, class_name, tag):
         return {}, f"(metrics unavailable: {e})"
 
 
+def designite_smells(tag):
+    """Smells DesigniteJava reported in the last designite_metrics(..., tag) run, one per line."""
+    counts = {}
+    for name in ("designCodeSmells.csv", "implementationCodeSmells.csv"):
+        path = f"./code_smells/tmp/{tag}/{name}"
+        if os.path.exists(path):
+            with open(path, newline="", encoding="utf-8", errors="replace") as f:
+                for row in csv.DictReader(f):
+                    if row["Code Smell"].strip() == "Unutilized Abstraction":   # false alarm when one file is analyzed alone
+                        continue
+                    where = f"method {row['Method Name']}" if row.get("Method Name") else f"class {row['Type Name']}"
+                    key = f"{row['Code Smell'].strip()} in {where.strip()}"
+                    counts[key] = counts.get(key, 0) + 1
+    return "\n".join(f"- {k}" + (f" (x{n})" if n > 1 else "") for k, n in counts.items()) or "(none)"
+
+
 def llm_usage(llms):
     return {"calls": sum(l.calls for l in llms),
             "prompt_tokens": sum(l.prompt_tokens for l in llms),
@@ -83,6 +100,7 @@ class ClassRun:
         self.fqn = index.fqn_of(self.after_file) or item["class"]
         self.dir = os.path.join(out_dir, self.fqn)
         self.dev_tests, self.has_evosuite, self.evosuite = [], False, None
+        self.test_timeout = args.test_timeout
         if args.evosuite != "off":
             self.evosuite = pt.EvoSuiteTests(index, self.fqn, self.after_file, evosuite_dir,
                                              search_budget=args.evosuite_budget, seed=args.seed)
@@ -99,7 +117,10 @@ class ClassRun:
         dropped = []
         if names:
             self.restore()
-            ok, out = pt.run_tests(names, self.after_root, clean=True, timeout=self.args.test_timeout)
+            started = time.time()
+            ok, out, _ = pt.run_tests(names, self.after_root, clean=True, timeout=self.args.test_timeout)
+            # a change that makes the tests hang is cut off at twice the time they need on the original code
+            self.test_timeout = min(self.args.test_timeout, max(180, int(2 * (time.time() - started))))
             if not ok:
                 dropped = sorted(pt.failing_test_classes(out)) or names
                 names = [n for n in names if n not in dropped]
@@ -120,11 +141,13 @@ class ClassRun:
         stage = None if ok else "compile"
         r["compiled"] = ok
         if ok and self.dev_tests:
-            ok, out = pt.run_tests(self.dev_tests, self.after_root, timeout=self.args.test_timeout)
-            if not ok:   # some project tests are flaky (sockets, timing): one retry before blaming the change
-                r["dev_tests_retried"] = True
-                ok, out = pt.run_tests(self.dev_tests, self.after_root, timeout=self.args.test_timeout)
+            ok, out, timed_out = pt.run_tests(self.dev_tests, self.after_root, timeout=self.test_timeout)
             r["dev_tests_run"] = pt.count_tests_run(out)
+            failing = [] if ok or timed_out else sorted(pt.failing_test_classes(out))
+            if failing:   # some project tests are flaky (sockets, timing): rerun the failing ones once
+                r["dev_tests_retried"] = failing
+                ok, retry_out, _ = pt.run_tests(failing, self.after_root, timeout=self.test_timeout)
+                out = out if ok else retry_out
             stage = None if ok else "developer tests"
         if ok and self.has_evosuite:
             ok, out = self.evosuite.run()
@@ -161,6 +184,10 @@ def run_refagent(run, config):
     try:
         before_metrics, before_metrics_text = designite_metrics(run.original, run.item["class"], "before")
         rec["CKO metrics"] = before_metrics
+        if args.planner_smells:
+            rec["smells_before"] = before_smells = designite_smells("before")
+            before_metrics_text += (f"\n\nCode smells detected by DesigniteJava in this class:\n{before_smells}\n"
+                                    "Plan refactorings that remove these smells without introducing new ones.")
         context, rec["dependents_in_context"], rec["dependents_omitted"] = \
             run.index.dependent_context(run.fqn, args.context_tokens)
 
@@ -182,13 +209,15 @@ def run_refagent(run, config):
 
         dependents_block = (f"\nSource code of the dependent classes (classes that use this class):\n{context}\n"
                             if context else "")
+        smells_block = (f"\nCode smells to remove (do not introduce new ones):\n{before_smells}\n"
+                        if args.planner_smells else "")
         query = f"""
                                 Following the instruction Instructions:{instruction}  and CKO metrics {before_metrics} and dependent classes, improve the provided java code {run.original} and improve the
                                 CKO metrics. You can assume that the given class and methods are functionally correct. Ensure that you do not
                                 Alter the behaviour of the external method while maintaining the behaviour of the method, maintaining both syntactic
                                 and semantic corectness. Don't remove any comments or annotations.
                                 Provide the java class within code block. Avoid using natural langiage explanations
-                                {dependents_block}"""
+                                {dependents_block}{smells_block}"""
         for i in range(args.max_iterations):
             started = time.time()
             code = last_code = generator.run(query)
@@ -207,6 +236,11 @@ def run_refagent(run, config):
             else:
                 accepted = code
                 after_metrics, _ = designite_metrics(code, run.item["class"], "after")
+                before_shown, after_shown = before_metrics, after_metrics
+                if args.planner_smells:
+                    r["smells_after"] = after_smells = designite_smells("after")
+                    before_shown = f"{before_metrics}\nCode smells:\n{before_smells}"
+                    after_shown = f"{after_metrics}\nCode smells:\n{after_smells}"
                 verdict = planner.send(None, """
                             Given the Java code before and after the proposed changes, along with their corresponding CKO metrics,
                             assess whether the code has improved. Analyze both versions of the code and compare the CKO metrics.
@@ -219,12 +253,12 @@ def run_refagent(run, config):
 
                             Return True or False.
                             Avoid using natural lanquage explanation
-                            """.format(run.original, before_metrics, code, after_metrics))
+                            """.format(run.original, before_shown, code, after_shown))
                 r["improved"] = parse_bool(verdict, default=False)
                 if r["improved"]:
                     rec["is improved"], rec["CKO metrics After"] = True, after_metrics
                 query = (f"The refactored class compiles and passes the tests, but its metrics did not improve.\n"
-                         f"CKO metrics before: {before_metrics}\nCKO metrics after: {after_metrics}\n"
+                         f"CKO metrics before: {before_shown}\nCKO metrics after: {after_shown}\n"
                          f"Improve the class further following the instructions. Provide the complete java class within code block.")
             r.update(round=i, feedback=summary[:2000], seconds=round(time.time() - started))
             rec["rounds"].append(r)
@@ -300,6 +334,8 @@ def main():
                         help="single mode: also give the LLM the dependent classes' source")
     parser.add_argument("--recipe", default="org.openrewrite.staticanalysis.CommonStaticAnalysis",
                         help="openrewrite mode: recipe to apply")
+    parser.add_argument("--planner-smells", action="store_true",
+                        help="refagent mode: also give the agents the class's DesigniteJava smells (not in the paper)")
     parser.add_argument("--run-name", default="", help="suffix of the results folder")
     parser.add_argument("--max-classes", type=int, default=0, help="random sample size; 0 = all eligible classes")
     parser.add_argument("--classes", default="", help="comma separated class names to run instead of a sample")
@@ -320,7 +356,8 @@ def main():
     args.model = "openrewrite" if args.mode == "openrewrite" else config.MODEL_NAME
     project = args.project_name
     before_root, after_root = f"projects/before/{project}", f"projects/after/{project}"
-    default_suffix = {"refagent": "", "single": "single-context" if args.single_context else "single",
+    default_suffix = {"refagent": "smells" if args.planner_smells else "",
+                      "single": "single-context" if args.single_context else "single",
                       "openrewrite": "openrewrite"}[args.mode]
     suffix = args.run_name or default_suffix
     out_dir = f"results/{project}" + (f"__{suffix}" if suffix else "")

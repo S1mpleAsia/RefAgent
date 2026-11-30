@@ -39,6 +39,9 @@ python -m refAgent.main apex-core --mode single --max-classes 30
 python -m refAgent.main apex-core --mode single --single-context --max-classes 30
 python -m refAgent.main apex-core --mode openrewrite --max-classes 30
 
+# variant (not in the paper): the agents also get the class's DesigniteJava smells; results in results/<project>__smells
+python -m refAgent.main apex-core --planner-smells --max-classes 30
+
 # compilation rate, test pass rate, smell reduction
 python -m evaluation.measure apex-core
 python -m evaluation.measure apex-core --run-name single          # also: single-context, openrewrite

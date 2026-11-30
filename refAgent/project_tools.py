@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 
 import javalang
@@ -58,13 +59,15 @@ def extract_class_name(path):
 # ---- Maven
 
 def run_mvn(args, project_dir, timeout=1800, env=None):
-    """Returns (returncode, stdout + stderr); 124 on timeout."""
+    """Returns (returncode, stdout + stderr); 124 on timeout, after killing Maven and the JVMs it forked."""
+    p = subprocess.Popen(f"mvn {MVN_EXTRA_ARGS} {args}", shell=True, cwd=project_dir, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, errors="replace", env=env, start_new_session=True)
     try:
-        p = subprocess.run(f"mvn {MVN_EXTRA_ARGS} {args}", shell=True, cwd=project_dir, capture_output=True,
-                           text=True, errors="replace", timeout=timeout, env=env)
-        return p.returncode, (p.stdout or "") + "\n" + (p.stderr or "")
-    except subprocess.TimeoutExpired as e:
-        out = e.stdout if isinstance(e.stdout, str) else (e.stdout or b"").decode("utf-8", "replace")
+        out = p.communicate(timeout=timeout)[0]
+        return p.returncode, out or ""
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        out = p.communicate()[0] or ""
         return 124, out + f"\n[ERROR] Maven timed out after {timeout} seconds"
 
 
@@ -95,10 +98,11 @@ def compile_project(project_dir):
 
 
 def run_tests(test_names, project_dir, clean=False, timeout=1800):
+    """Returns (passed, output, timed_out)."""
     goal = "clean test" if clean else "test"
     code, out = run_mvn(f"-Dtest={','.join(test_names)} -Dsurefire.failIfNoSpecifiedTests=false "
                         f"-DfailIfNoTests=false {goal}", project_dir, timeout=timeout)
-    return code == 0, out
+    return code == 0, out, code == 124
 
 
 def run_openrewrite(source_dir, out_dir, recipe):
@@ -280,6 +284,7 @@ class EvoSuiteTests:
             p = subprocess.run(["java", "-cp", self._classpath(with_tests=True), "org.junit.runner.JUnitCore",
                                 self.fqn + "_ESTest"],
                                capture_output=True, text=True, errors="replace", timeout=timeout, cwd=self.dir)
-            return p.returncode == 0, p.stdout + "\n" + p.stderr
+            report = p.stdout[max(p.stdout.rfind("\nThere w"), 0):]   # JUnit's failure list, without EvoSuite's log
+            return p.returncode == 0, report + "\n" + p.stderr[-2000:]
         except subprocess.TimeoutExpired:
             return False, f"EvoSuite tests timed out after {timeout} seconds"
