@@ -13,6 +13,9 @@ MVN_EXTRA_ARGS = os.environ.get("REFAGENT_MVN_ARGS", "-B -Dcheckstyle.skip=true 
 EVOSUITE_JAR = os.path.join(REPO_ROOT, "evosuite", "evosuite-1.2.0.jar")
 EVOSUITE_RUNTIME_JAR = os.path.join(REPO_ROOT, "evosuite", "evosuite-standalone-runtime-1.2.0.jar")
 CLASSPATH_FILE = ".refagent_cp.txt"
+OPENREWRITE_PLUGIN = "org.openrewrite.maven:rewrite-maven-plugin:5.47.3"
+OPENREWRITE_RECIPES = "org.openrewrite.recipe:rewrite-static-analysis:1.21.1"
+OPENREWRITE_EXCLUSIONS = "**/src/main/resources/**,**/src/test/resources/**,**/*.png,**/*.ico,**/*.jar,**/*.zip,**/*.jks"
 
 _encoding = None
 
@@ -54,11 +57,11 @@ def extract_class_name(path):
 
 # ---- Maven
 
-def run_mvn(args, project_dir, timeout=1800):
+def run_mvn(args, project_dir, timeout=1800, env=None):
     """Returns (returncode, stdout + stderr); 124 on timeout."""
     try:
         p = subprocess.run(f"mvn {MVN_EXTRA_ARGS} {args}", shell=True, cwd=project_dir, capture_output=True,
-                           text=True, errors="replace", timeout=timeout)
+                           text=True, errors="replace", timeout=timeout, env=env)
         return p.returncode, (p.stdout or "") + "\n" + (p.stderr or "")
     except subprocess.TimeoutExpired as e:
         out = e.stdout if isinstance(e.stdout, str) else (e.stdout or b"").decode("utf-8", "replace")
@@ -95,6 +98,16 @@ def run_tests(test_names, project_dir, clean=False, timeout=1800):
     goal = "clean test" if clean else "test"
     code, out = run_mvn(f"-Dtest={','.join(test_names)} -Dsurefire.failIfNoSpecifiedTests=false "
                         f"-DfailIfNoTests=false {goal}", project_dir, timeout=timeout)
+    return code == 0, out
+
+
+def run_openrewrite(source_dir, out_dir, recipe):
+    """Apply an OpenRewrite recipe to a fresh copy of the project. Binary files are excluded: it reads them as text."""
+    shutil.rmtree(out_dir, ignore_errors=True)
+    shutil.copytree(source_dir, out_dir, ignore=shutil.ignore_patterns("target", ".git"))
+    code, out = run_mvn(f"{OPENREWRITE_PLUGIN}:run -Drewrite.recipeArtifactCoordinates={OPENREWRITE_RECIPES} "
+                        f"-Drewrite.activeRecipes={recipe} '-Drewrite.exclusions={OPENREWRITE_EXCLUSIONS}'",
+                        out_dir, env=dict(os.environ, MAVEN_OPTS="-Xmx8g"))
     return code == 0, out
 
 

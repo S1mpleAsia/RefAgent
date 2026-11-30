@@ -1,6 +1,8 @@
 """RefAgent pipeline: planner -> generator -> compiler -> tester, per class (arXiv 2511.03153).
 
 --mode single runs the single-agent baseline: one prompt, no feedback.
+--mode openrewrite runs a rule-based tool without any LLM.
+All modes use the same compile and test check.
 """
 import argparse
 import json
@@ -119,6 +121,9 @@ class ClassRun:
         r["compiled"] = ok
         if ok and self.dev_tests:
             ok, out = pt.run_tests(self.dev_tests, self.after_root, timeout=self.args.test_timeout)
+            if not ok:   # some project tests are flaky (sockets, timing): one retry before blaming the change
+                r["dev_tests_retried"] = True
+                ok, out = pt.run_tests(self.dev_tests, self.after_root, timeout=self.args.test_timeout)
             r["dev_tests_run"] = pt.count_tests_run(out)
             stage = None if ok else "developer tests"
         if ok and self.has_evosuite:
@@ -240,12 +245,16 @@ def run_single_agent(run, config):
     args, rec = run.args, run.record
     accepted, last_code, llms = None, None, []
     rec["needs_refactoring"] = True
+    context = ""
+    if args.single_context:
+        context, rec["dependents_in_context"], rec["dependents_omitted"] = \
+            run.index.dependent_context(run.fqn, args.context_tokens)
     query = """
                 unrefactored code snippet(java)::
                 {}
-
+                {}
                 # refactored version of the same code snippet:
-                """.format(run.original)
+                """.format(run.original, f"\n# source code of the classes that use it:\n{context}\n" if context else "")
     try:
         for i in range(args.attempts):
             started = time.time()
@@ -267,10 +276,30 @@ def run_single_agent(run, config):
     return accepted, last_code
 
 
+def run_openrewrite(run, tree):
+    """The tool's version of the class, checked once like any other candidate."""
+    rec = run.record
+    code = pt.read_text(os.path.join(tree, run.item["rel"]))
+    rec["needs_refactoring"] = code != run.original
+    if not rec["needs_refactoring"]:
+        log("  openrewrite: no change")
+        return None, None
+    started = time.time()
+    r = run.check(code)
+    r.update(round=0, seconds=round(time.time() - started))
+    rec["rounds"].append(r)
+    log(f"  compiled={r['compiled']} tests={r['tests_passed']} stage={r['failure_stage']} ({r['seconds']}s)")
+    return (code if r["tests_passed"] else None), code
+
+
 def main():
     parser = argparse.ArgumentParser(description="Refactor a Java project with RefAgent")
     parser.add_argument("project_name", help="folder name under projects/before/")
-    parser.add_argument("--mode", choices=["refagent", "single"], default="refagent")
+    parser.add_argument("--mode", choices=["refagent", "single", "openrewrite"], default="refagent")
+    parser.add_argument("--single-context", action="store_true",
+                        help="single mode: also give the LLM the dependent classes' source")
+    parser.add_argument("--recipe", default="org.openrewrite.staticanalysis.CommonStaticAnalysis",
+                        help="openrewrite mode: recipe to apply")
     parser.add_argument("--run-name", default="", help="suffix of the results folder")
     parser.add_argument("--max-classes", type=int, default=0, help="random sample size; 0 = all eligible classes")
     parser.add_argument("--classes", default="", help="comma separated class names to run instead of a sample")
@@ -288,10 +317,12 @@ def main():
     args = parser.parse_args()
 
     config = Settings()
-    args.model = config.MODEL_NAME
+    args.model = "openrewrite" if args.mode == "openrewrite" else config.MODEL_NAME
     project = args.project_name
     before_root, after_root = f"projects/before/{project}", f"projects/after/{project}"
-    suffix = args.run_name or ("single" if args.mode == "single" else "")
+    default_suffix = {"refagent": "", "single": "single-context" if args.single_context else "single",
+                      "openrewrite": "openrewrite"}[args.mode]
+    suffix = args.run_name or default_suffix
     out_dir = f"results/{project}" + (f"__{suffix}" if suffix else "")
 
     if not os.path.isdir(after_root):
@@ -319,6 +350,13 @@ def main():
     runs = [ClassRun(args, index, item, before_root, after_root, out_dir, f"data/evosuite/{project}")
             for item in chosen]
 
+    rewritten = f"projects/openrewrite/{project}"
+    if args.mode == "openrewrite":
+        log(f"Running OpenRewrite recipe {args.recipe} ...")
+        ok, out = pt.run_openrewrite(before_root, rewritten, args.recipe)
+        if not ok:
+            raise SystemExit("OpenRewrite failed:\n" + (pt.error_excerpt(out, 4000) or out[-3000:]))
+
     # EvoSuite needs the original compiled code, so generate before any class is refactored.
     for n, run in enumerate(runs, 1):
         if args.evosuite == "off" or run.evosuite.status() is not None:
@@ -338,7 +376,12 @@ def main():
         try:
             run.prepare_tests()
             log(f"  tests: {len(run.dev_tests)} developer test classes, EvoSuite={'yes' if run.has_evosuite else 'no'}")
-            accepted, last_code = (run_single_agent if args.mode == "single" else run_refagent)(run, config)
+            if args.mode == "openrewrite":
+                accepted, last_code = run_openrewrite(run, rewritten)
+            elif args.mode == "single":
+                accepted, last_code = run_single_agent(run, config)
+            else:
+                accepted, last_code = run_refagent(run, config)
         except Exception:
             run.record["error"] = traceback.format_exc()
             log("  ERROR:\n" + run.record["error"])

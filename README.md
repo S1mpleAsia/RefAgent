@@ -34,12 +34,14 @@ For a non-OpenAI endpoint: `export OPENAI_API_BASE="http://host:port/v1"`.
 # clone the tag into projects/before/, copy to projects/after/, run on 30 sampled classes
 ./run_refAgent.sh apache/apex-core v3.7.0 --max-classes 30
 
-# single-agent baseline on the same sample
+# baselines on the same sample: one LLM call (class only, or with dependent classes), and a rule-based tool
 python -m refAgent.main apex-core --mode single --max-classes 30
+python -m refAgent.main apex-core --mode single --single-context --max-classes 30
+python -m refAgent.main apex-core --mode openrewrite --max-classes 30
 
 # compilation rate, test pass rate, smell reduction
 python -m evaluation.measure apex-core
-python -m evaluation.measure apex-core --run-name single
+python -m evaluation.measure apex-core --run-name single          # also: single-context, openrewrite
 ```
 
 `python -m refAgent.main --help` lists all options (`--classes`, `--max-iterations`, `--evosuite`, `--resume`, ...).
