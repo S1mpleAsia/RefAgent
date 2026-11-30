@@ -10,6 +10,7 @@ import json
 import os
 import random
 import shutil
+import subprocess
 import time
 import traceback
 
@@ -66,6 +67,26 @@ def designite_metrics(java_code, class_name, tag):
         return calculator.compute_metrics_for_class(), calculator.as_string()
     except Exception as e:
         return {}, f"(metrics unavailable: {e})"
+
+
+def project_smell_counts(before_root, project):
+    """Smells per class in the original project, from one DesigniteJava run (cached)."""
+    cache = f"projects/smells/{project}.json"
+    if os.path.exists(cache):
+        return json.loads(pt.read_text(cache))
+    out = f"projects/smells/{project}"
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    subprocess.run(["java", "-jar", DESIGNITE_JAR, "-i", before_root, "-o", out], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    counts = {}
+    for name in ("designCodeSmells.csv", "implementationCodeSmells.csv"):
+        with open(f"{out}/{name}", newline="", encoding="utf-8", errors="replace") as f:
+            for row in csv.DictReader(f):
+                fqn = f"{row['Package Name'].strip()}.{row['Type Name'].strip()}"
+                counts[fqn] = counts.get(fqn, 0) + 1
+    pt.write_text(cache, json.dumps(counts))
+    return counts
 
 
 def designite_smells(tag):
@@ -337,6 +358,8 @@ def main():
     parser.add_argument("--planner-smells", action="store_true",
                         help="refagent mode: also give the agents the class's DesigniteJava smells (not in the paper)")
     parser.add_argument("--run-name", default="", help="suffix of the results folder")
+    parser.add_argument("--min-smells", type=int, default=0,
+                        help="sample only among classes with at least this many DesigniteJava smells")
     parser.add_argument("--max-classes", type=int, default=0, help="random sample size; 0 = all eligible classes")
     parser.add_argument("--classes", default="", help="comma separated class names to run instead of a sample")
     parser.add_argument("--seed", type=int, default=42)
@@ -359,6 +382,8 @@ def main():
     default_suffix = {"refagent": "smells" if args.planner_smells else "",
                       "single": "single-context" if args.single_context else "single",
                       "openrewrite": "openrewrite"}[args.mode]
+    if args.min_smells:   # a different sample, so a different results folder
+        default_suffix = f"min{args.min_smells}" + (f"-{default_suffix}" if default_suffix else "")
     suffix = args.run_name or default_suffix
     out_dir = f"results/{project}" + (f"__{suffix}" if suffix else "")
 
@@ -373,6 +398,13 @@ def main():
     log(f"Indexed {len(index.sources)} classes, {index.build_graph()} dependency edges")
 
     eligible = select_classes(before_root, args.max_class_tokens)
+    log(f"{len(eligible)} classes under {args.max_class_tokens} tokens")
+    if args.min_smells:
+        counts = project_smell_counts(before_root, project)
+        for c in eligible:
+            c["smells"] = counts.get(c["rel"].split("/src/main/java/")[1][:-5].replace("/", "."), 0)
+        eligible = [c for c in eligible if c["smells"] >= args.min_smells]
+        log(f"{len(eligible)} of them have at least {args.min_smells} smells ({sum(c['smells'] for c in eligible)} in total)")
     if args.classes:
         wanted = {c.strip() for c in args.classes.split(",")}
         chosen = [c for c in eligible if c["class"] in wanted]
@@ -380,7 +412,7 @@ def main():
         chosen = sorted(random.Random(args.seed).sample(eligible, args.max_classes), key=lambda c: c["rel"])
     else:
         chosen = eligible
-    log(f"{len(eligible)} eligible classes under {args.max_class_tokens} tokens; running {len(chosen)}")
+    log(f"{len(eligible)} eligible classes; running {len(chosen)}")
     pt.write_text(f"{out_dir}/selection.json",
                   json.dumps({"args": vars(args), "eligible": len(eligible), "chosen": chosen}, indent=2))
 
