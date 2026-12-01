@@ -97,6 +97,12 @@ def compile_project(project_dir):
     return code == 0, out
 
 
+def compile_tests(project_dir):
+    """Rebuild the test classes that compile_project's clean removed; some EvoSuite tests use them."""
+    code, out = run_mvn("test-compile -DskipTests", project_dir)
+    return code == 0, out
+
+
 def run_tests(test_names, project_dir, clean=False, timeout=1800):
     """Returns (passed, output, timed_out)."""
     goal = "clean test" if clean else "test"

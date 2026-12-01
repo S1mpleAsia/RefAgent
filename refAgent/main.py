@@ -171,6 +171,10 @@ class ClassRun:
                 out = out if ok else retry_out
             stage = None if ok else "developer tests"
         if ok and self.has_evosuite:
+            if not self.dev_tests:
+                ok, out = pt.compile_tests(self.after_root)
+                stage = None if ok else "the project's test code"
+        if ok and self.has_evosuite:
             ok, out = self.evosuite.run()
             stage = None if ok else "EvoSuite tests"
         if stage:
