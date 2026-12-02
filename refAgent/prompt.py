@@ -57,13 +57,3 @@ produce a concise JSON object with two keys: 'summary' and 'suggestions'.
 'suggestions' should provide 2-4 concrete steps to debug or fix the failing test.
 Return ONLY the JSON object and no additional text.
 """
-
-MULTI_TEST_SUMMARY_PROMPT = """
-You are an assistant that synthesizes multiple Java test failure reports into a single actionable summary.
-Given a list of individual test failure summaries (or raw stderr snippets) and the relevant original and refactored Java code,
-produce a single JSON object with these keys:
-- 'summary': a concise combined description of the main failure modes across tests (1-3 sentences).
-- 'top_failures': a short list of the most frequent or important failure causes (2-4 items).
-- 'suggestions': 3-6 concrete steps to investigate and fix the test suite failures, prioritized.
-Return ONLY the JSON object and no additional text.
-"""

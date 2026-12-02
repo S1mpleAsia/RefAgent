@@ -20,10 +20,6 @@ class JavaMetricsCalculator:
         self.method_metrics_file = os.path.join(output_path, 'methodMetrics.csv')
         self.type_metrics_file = os.path.join(output_path, 'typeMetrics.csv')
         self.java_code = None
-
-    def parse_java_code(self, file_path):
-        with open(file_path, 'r') as f:
-            self.java_code = f.read()
             
     def run_designite(self):
         """
@@ -106,13 +102,6 @@ class JavaMetricsCalculator:
                 "Method Metrics": method_metrics
             }
         return final_metrics
-
-    def get_metrics(self):
-        """
-        Get the computed metrics.
-        :return: Dictionary of computed metrics.
-        """
-        return self.metrics
     
     def as_string(self):
         """
@@ -133,31 +122,6 @@ class JavaMetricsCalculator:
             result.append("\n")
         return "\n".join(result)
     
-    def clean_repository(self):
-        """
-        Clean the input and output paths by removing all .java files and temporary files.
-        """
-        print("Cleaning repository...")
-        # Clean .java files in input_path
-        java_files = glob.glob(os.path.join(self.input_path, "**/*.java"), recursive=True)
-        for file_path in java_files:
-            try:
-                os.remove(file_path)
-                print(f"Removed Java file: {file_path}")
-            except Exception as e:
-                print(f"Error removing Java file {file_path}: {e}")
-        
-        # Clean temporary files in output_path
-        extensions_to_remove = ['*.csv', '*.log', '*.tmp']
-        for ext in extensions_to_remove:
-            for file_path in glob.glob(os.path.join(self.output_path, ext)):
-                try:
-                    os.remove(file_path)
-                    print(f"Removed: {file_path}")
-                except Exception as e:
-                    print(f"Error removing {file_path}: {e}")
-        print("Repository cleaning completed.")
-
 # Example Usage
 if __name__ == "__main__":
     input_path = "code_smells/project"  # Path to the Java code directory
